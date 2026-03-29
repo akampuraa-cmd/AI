@@ -19,6 +19,8 @@ class ModelConfig:
     dropout: float = 0.1
     vocab_size: int = 4096
     bias: bool = False
+    use_rope: bool = True  # Use Rotary Position Embeddings instead of learned
+    rope_theta: float = 10000.0  # Base frequency for RoPE
 
 
 @dataclass
@@ -34,6 +36,25 @@ class TrainingConfig:
     early_stop_patience: int = 10
     val_split: float = 0.1
     stride_divisor: int = 2  # stride = context_length // stride_divisor
+
+
+@dataclass
+class InstructionTuningConfig:
+    """Instruction fine-tuning hyperparameters."""
+    learning_rate: float = 1e-5
+    weight_decay: float = 0.01
+    epochs: int = 20
+    batch_size: int = 8
+    warmup_ratio: float = 0.05
+    grad_clip: float = 1.0
+    val_split: float = 0.1
+    checkpoint_every: int = 5
+    early_stop_patience: int = 5
+    max_seq_length: int = 0  # 0 = use model context_length
+    # Chat template tokens
+    user_token: str = "<|user|>"
+    assistant_token: str = "<|assistant|>"
+    end_turn_token: str = "<|end|>"
 
 
 @dataclass
@@ -55,6 +76,8 @@ class PathConfig:
     corpus_path: str = "./trained_models/corpus.txt"
     best_model_path: str = "./trained_models/model_best.pt"
     final_model_path: str = "./trained_models/model_final.pt"
+    instruct_model_path: str = "./trained_models/model_instruct.pt"
+    instruct_data_path: str = "./data/instructions.json"
 
     def ensure_dirs(self) -> None:
         """Create directories if they don't exist."""
@@ -67,6 +90,7 @@ class Config:
     """Master configuration combining all sub-configs."""
     model: ModelConfig = field(default_factory=ModelConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
+    instruction: InstructionTuningConfig = field(default_factory=InstructionTuningConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     paths: PathConfig = field(default_factory=PathConfig)
 
@@ -85,6 +109,7 @@ class Config:
                 d_ff=1024,
                 context_length=256,
                 dropout=0.1,
+                use_rope=True,
             )
         )
 
@@ -99,6 +124,7 @@ class Config:
                 d_ff=2048,
                 context_length=512,
                 dropout=0.1,
+                use_rope=True,
             )
         )
 
@@ -113,5 +139,6 @@ class Config:
                 d_ff=3072,
                 context_length=512,
                 dropout=0.1,
+                use_rope=True,
             )
         )

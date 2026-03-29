@@ -2,6 +2,8 @@
 
 Every component (attention, layer norm, positional embeddings, feed-forward)
 is implemented manually -- no nn.TransformerDecoder.
+
+Supports both learned positional embeddings and Rotary Position Embeddings (RoPE).
 """
 
 import logging
@@ -41,8 +43,101 @@ class LayerNorm(nn.Module):
         return out
 
 
+# ----------------------------------------------------------------------
+# Rotary Position Embeddings (RoPE)
+# ----------------------------------------------------------------------
+
+
+class RotaryPositionEmbedding(nn.Module):
+    """Rotary Position Embeddings (RoPE).
+
+    Encodes position information by rotating pairs of dimensions in the
+    query and key vectors. This allows the attention score between two
+    tokens to depend on their *relative* distance, not absolute position.
+
+    Key advantages over learned positional embeddings:
+    - Better generalization to sequence lengths unseen during training
+    - Relative position awareness decays gracefully with distance
+    - No extra learned parameters
+
+    Reference: Su et al., "RoFormer: Enhanced Transformer with Rotary
+    Position Embedding" (2021). https://arxiv.org/abs/2104.09864
+    """
+
+    def __init__(self, head_dim: int, max_seq_len: int = 4096, theta: float = 10000.0) -> None:
+        super().__init__()
+        self.head_dim = head_dim
+        self.max_seq_len = max_seq_len
+        self.theta = theta
+
+        # Precompute the frequency bands
+        # Each pair of dimensions gets a different frequency
+        # freqs[i] = 1 / (theta^(2i/d)) for i in [0, d/2)
+        freqs = 1.0 / (
+            theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+        )
+        self.register_buffer("freqs", freqs)  # (head_dim / 2,)
+
+        # Precompute cos/sin for all positions up to max_seq_len
+        positions = torch.arange(max_seq_len, dtype=torch.float32)
+        angles = torch.outer(positions, freqs)  # (max_seq_len, head_dim / 2)
+        self.register_buffer("cos_cached", angles.cos())  # (max_seq_len, head_dim / 2)
+        self.register_buffer("sin_cached", angles.sin())  # (max_seq_len, head_dim / 2)
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, offset: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply rotary embeddings to query and key tensors.
+
+        Args:
+            q: (B, n_heads, T, head_dim)
+            k: (B, n_heads, T, head_dim)
+            offset: Position offset (for KV-cache / incremental decoding)
+
+        Returns:
+            Rotated (q, k) with same shapes.
+        """
+        T = q.size(2)
+        cos = self.cos_cached[offset : offset + T].unsqueeze(0).unsqueeze(0)  # (1, 1, T, hd/2)
+        sin = self.sin_cached[offset : offset + T].unsqueeze(0).unsqueeze(0)  # (1, 1, T, hd/2)
+
+        q_rot = self._rotate(q, cos, sin)
+        k_rot = self._rotate(k, cos, sin)
+        return q_rot, k_rot
+
+    @staticmethod
+    def _rotate(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply the rotation to a tensor.
+
+        Splits the last dimension into pairs, rotates each pair by the
+        corresponding angle, and reassembles.
+        """
+        # Split into even and odd dimensions
+        x1 = x[..., 0::2]  # (B, nh, T, hd/2)
+        x2 = x[..., 1::2]  # (B, nh, T, hd/2)
+
+        # Apply rotation: [x1, x2] -> [x1*cos - x2*sin, x1*sin + x2*cos]
+        rotated_x1 = x1 * cos - x2 * sin
+        rotated_x2 = x1 * sin + x2 * cos
+
+        # Interleave back: stack on last dim then reshape
+        out = torch.stack([rotated_x1, rotated_x2], dim=-1)
+        return out.flatten(-2)  # (B, nh, T, hd)
+
+
+# ----------------------------------------------------------------------
+# Attention
+# ----------------------------------------------------------------------
+
+
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal (masked) self-attention."""
+    """Multi-head causal (masked) self-attention.
+
+    Supports both learned positional embeddings (applied externally) and
+    RoPE (applied internally to Q and K).
+    """
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -52,12 +147,21 @@ class CausalSelfAttention(nn.Module):
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.d_model // cfg.n_heads
         self.d_model = cfg.d_model
+        self.use_rope = cfg.use_rope
 
         # Combined QKV projection for efficiency
         self.qkv_proj = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=cfg.bias)
         self.out_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=cfg.bias)
         self.attn_dropout = nn.Dropout(cfg.dropout)
         self.resid_dropout = nn.Dropout(cfg.dropout)
+
+        # RoPE (if enabled)
+        if self.use_rope:
+            self.rope = RotaryPositionEmbedding(
+                head_dim=self.head_dim,
+                max_seq_len=cfg.context_length * 4,  # allow some extrapolation
+                theta=cfg.rope_theta,
+            )
 
         # Causal mask (upper-triangular)
         mask = torch.triu(
@@ -77,6 +181,10 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+
+        # Apply RoPE to Q and K if enabled
+        if self.use_rope:
+            q, k = self.rope(q, k)
 
         # Scaled dot-product attention
         scale = math.sqrt(self.head_dim)
@@ -133,16 +241,28 @@ class TransformerBlock(nn.Module):
 
 
 class MicroGPT(nn.Module):
-    """Decoder-only GPT language model."""
+    """Decoder-only GPT language model.
+
+    Supports two positional encoding strategies:
+    - Learned positional embeddings (use_rope=False): Traditional approach,
+      limited to context_length seen during training.
+    - Rotary Position Embeddings (use_rope=True): Encodes relative position
+      via rotation, generalizes better to longer sequences.
+    """
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
 
-        # Embeddings
+        # Token embedding
         self.token_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        self.pos_emb = nn.Embedding(cfg.context_length, cfg.d_model)
         self.emb_dropout = nn.Dropout(cfg.dropout)
+
+        # Positional embedding (only used when RoPE is disabled)
+        if not cfg.use_rope:
+            self.pos_emb = nn.Embedding(cfg.context_length, cfg.d_model)
+        else:
+            self.pos_emb = None
 
         # Transformer blocks
         self.blocks = nn.ModuleList(
@@ -164,7 +284,8 @@ class MicroGPT(nn.Module):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layers))
 
         logger.info(
-            "MicroGPT initialized: %s",
+            "MicroGPT initialized (RoPE=%s): %s",
+            cfg.use_rope,
             self.count_parameters(verbose=False),
         )
 
@@ -185,10 +306,6 @@ class MicroGPT(nn.Module):
     def count_parameters(self, verbose: bool = True) -> str:
         """Print and return a parameter-count breakdown."""
         total = sum(p.numel() for p in self.parameters())
-        # Subtract tied weights (counted once)
-        unique = sum(p.numel() for p in self.parameters()) - self.token_emb.weight.numel()
-        # Actually, weight tying means head.weight IS token_emb.weight,
-        # so total already counts it once.
         lines = []
         if verbose:
             for name, param in self.named_parameters():
@@ -217,11 +334,18 @@ class MicroGPT(nn.Module):
         )
 
         device = input_ids.device
-        positions = torch.arange(0, T, dtype=torch.long, device=device)  # (T,)
 
         tok_emb = self.token_emb(input_ids)  # (B, T, d_model)
-        pos_emb = self.pos_emb(positions)  # (T, d_model)
-        x = self.emb_dropout(tok_emb + pos_emb)
+
+        if self.pos_emb is not None:
+            # Learned positional embeddings
+            positions = torch.arange(0, T, dtype=torch.long, device=device)
+            pos_emb = self.pos_emb(positions)  # (T, d_model)
+            x = self.emb_dropout(tok_emb + pos_emb)
+        else:
+            # RoPE: no additive positional embedding; rotation is applied
+            # inside each attention layer
+            x = self.emb_dropout(tok_emb)
 
         for block in self.blocks:
             x = block(x)
