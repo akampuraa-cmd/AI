@@ -1,0 +1,23 @@
+[
+    {
+        "instruction": "What is machine learning?",
+        "response": "Machine learning is a subset of artificial intelligence where computer systems learn and improve from experience without being explicitly programmed. It uses algorithms to find patterns in data and make decisions or predictions based on those patterns."
+    },
+    {
+        "instruction": "Explain the difference between supervised and unsupervised learning.",
+        "response": "Supervised learning uses labeled training data where the correct output is known, and the model learns to map inputs to outputs. Unsupervised learning works with unlabeled data and finds hidden patterns or structures on its own, such as clustering similar items together."
+    },
+    {
+        "instruction": "What is a neural network?",
+        "response": "A neural network is a computing system inspired by biological neural networks in the brain. It consists of layers of interconnected nodes (neurons) that process information. Each connection has a weight that adjusts during training, allowing the network to learn complex patterns from data."
+    },
+    {
+        "instruction": "What is overfitting?",
+        "response": "Overfitting occurs when a machine learning model learns the training data too well, including its noise and outliers, rather than the underlying pattern. An overfit model performs excellently on training data but poorly on new, unseen data. It can be prevented using techniques like regularization, dropout, and using more training data."
+    },
+    {
+        "instruction": "Summarize the following text.",
+        "context": "The transformer architecture was introduced in the paper 'Attention Is All You Need' by Vaswani et al. in 2017. It replaced recurrent neural networks with self-attention mechanisms, allowing for much better parallelization during training. This led to significant improvements in natural language processing tasks and became the foundation for models like BERT, GPT, and T5.",
+        "response": "The transformer architecture, introduced in 2017, uses self-attention instead of recurrence, enabling better parallelization and improved NLP performance. It became the basis for major models like BERT and GPT."
+    }
+]
