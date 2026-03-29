@@ -88,6 +88,8 @@ def save_checkpoint(
                 "dropout": config.model.dropout,
                 "vocab_size": config.model.vocab_size,
                 "bias": config.model.bias,
+                "use_rope": config.model.use_rope,
+                "rope_theta": config.model.rope_theta,
             },
         },
         path,
@@ -223,7 +225,7 @@ def train(config: Config) -> None:
     patience_counter = 0
     global_step = 0
 
-    logger.info("Starting training...")
+    logger.info("Starting training (RoPE=%s)...", config.model.use_rope)
     for epoch in range(1, config.training.epochs + 1):
         model.train()
         epoch_loss = 0.0

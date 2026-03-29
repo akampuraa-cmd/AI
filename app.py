@@ -3,6 +3,9 @@
 Launches a browser-based interface to chat with a trained model,
 adjust generation parameters, and upload new training data.
 
+Automatically detects whether the loaded model is instruction-tuned
+and formats prompts accordingly.
+
 Usage:
     python app.py
 """
@@ -10,8 +13,7 @@ Usage:
 import logging
 import os
 import shutil
-import tempfile
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -33,6 +35,12 @@ MODEL: Optional[MicroGPT] = None
 TOKENIZER: Optional[BPETokenizer] = None
 DEVICE: torch.device = torch.device("cpu")
 CONFIG: Config = Config.small()
+IS_INSTRUCT: bool = False
+INSTRUCT_TOKENS: Dict[str, str] = {
+    "user_token": "<|user|>",
+    "assistant_token": "<|assistant|>",
+    "end_turn_token": "<|end|>",
+}
 
 
 def get_device() -> torch.device:
@@ -44,8 +52,11 @@ def get_device() -> torch.device:
 
 
 def load_model() -> Tuple[bool, str]:
-    """Attempt to load the latest trained model and tokenizer."""
-    global MODEL, TOKENIZER, DEVICE, CONFIG
+    """Attempt to load the latest trained model and tokenizer.
+
+    Prefers instruction-tuned model if available, falls back to base model.
+    """
+    global MODEL, TOKENIZER, DEVICE, CONFIG, IS_INSTRUCT, INSTRUCT_TOKENS
 
     DEVICE = get_device()
     logger.info("Device: %s", DEVICE)
@@ -64,11 +75,18 @@ def load_model() -> Tuple[bool, str]:
     TOKENIZER = BPETokenizer()
     TOKENIZER.load(tok_path)
 
-    # Find best model checkpoint
-    model_path = CONFIG.paths.best_model_path
-    if not os.path.exists(model_path):
-        model_path = CONFIG.paths.final_model_path
-    if not os.path.exists(model_path):
+    # Find model checkpoint (prefer instruct > best > final)
+    model_path = None
+    for candidate in [
+        CONFIG.paths.instruct_model_path,
+        CONFIG.paths.best_model_path,
+        CONFIG.paths.final_model_path,
+    ]:
+        if os.path.exists(candidate):
+            model_path = candidate
+            break
+
+    if model_path is None:
         return False, (
             "Tokenizer loaded but no trained model found.\n"
             "Please run: python train.py --size small\n"
@@ -78,6 +96,12 @@ def load_model() -> Tuple[bool, str]:
     # Load checkpoint
     checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
     model_cfg_dict = checkpoint["model_config"]
+
+    # Handle older checkpoints that don't have RoPE fields
+    if "use_rope" not in model_cfg_dict:
+        model_cfg_dict["use_rope"] = False
+        model_cfg_dict["rope_theta"] = 10000.0
+
     model_cfg = ModelConfig(**model_cfg_dict)
     CONFIG.model = model_cfg
 
@@ -85,12 +109,21 @@ def load_model() -> Tuple[bool, str]:
     MODEL.load_state_dict(checkpoint["model_state_dict"])
     MODEL.eval()
 
+    # Check if instruction-tuned
+    IS_INSTRUCT = checkpoint.get("is_instruct", False)
+    if IS_INSTRUCT and "instruct_config" in checkpoint:
+        INSTRUCT_TOKENS = checkpoint["instruct_config"]
+
     param_count = MODEL.count_parameters(verbose=False)
+    model_type = "Instruction-Tuned" if IS_INSTRUCT else "Base (text continuation)"
+    rope_status = "RoPE" if model_cfg.use_rope else "Learned"
     info = (
         f"Model loaded successfully!\n"
+        f"  Type: {model_type}\n"
         f"  Parameters: {param_count}\n"
         f"  Vocab size: {TOKENIZER.vocab_size}\n"
         f"  Context length: {model_cfg.context_length}\n"
+        f"  Position encoding: {rope_status}\n"
         f"  Device: {DEVICE}\n"
         f"  Checkpoint: {model_path}\n"
         f"  Training loss: {checkpoint.get('train_loss', 'N/A')}\n"
@@ -98,6 +131,38 @@ def load_model() -> Tuple[bool, str]:
     )
     logger.info(info)
     return True, info
+
+
+def _build_instruct_prompt(
+    message: str,
+    history: List[List[str]],
+) -> str:
+    """Build a chat-template prompt for instruction-tuned models."""
+    ut = INSTRUCT_TOKENS["user_token"]
+    at = INSTRUCT_TOKENS["assistant_token"]
+    et = INSTRUCT_TOKENS["end_turn_token"]
+
+    parts = []
+    # Include recent history for context
+    for user_msg, bot_msg in history[-3:]:
+        parts.append(f"{ut} {user_msg} {et}\n{at} {bot_msg} {et}\n")
+    # Current turn
+    parts.append(f"{ut} {message} {et}\n{at} ")
+    return "".join(parts)
+
+
+def _build_base_prompt(
+    message: str,
+    history: List[List[str]],
+) -> str:
+    """Build a simple continuation prompt for base models."""
+    context_parts = []
+    for user_msg, bot_msg in history[-3:]:
+        context_parts.append(user_msg)
+        if bot_msg:
+            context_parts.append(bot_msg)
+    context_parts.append(message)
+    return " ".join(context_parts)
 
 
 def chat_respond(
@@ -117,17 +182,15 @@ def chat_respond(
             "1. Place .txt files in ./data/\n"
             "2. Run: python ingest.py --source ./data/\n"
             "3. Run: python train.py --size small\n"
-            "4. Restart this app."
+            "4. (Optional) Run: python instruction_tune.py --data ./data/instructions.json\n"
+            "5. Restart this app."
         )
 
-    # Build context from history + current message
-    context_parts = []
-    for user_msg, bot_msg in history[-3:]:  # Last 3 turns for context
-        context_parts.append(user_msg)
-        if bot_msg:
-            context_parts.append(bot_msg)
-    context_parts.append(message)
-    prompt = " ".join(context_parts)
+    # Build prompt based on model type
+    if IS_INSTRUCT:
+        prompt = _build_instruct_prompt(message, history)
+    else:
+        prompt = _build_base_prompt(message, history)
 
     try:
         response = generate(
@@ -141,7 +204,17 @@ def chat_respond(
             repetition_penalty=rep_penalty,
             device=DEVICE,
         )
-        return response if response.strip() else "(empty response - try adjusting parameters)"
+
+        # For instruct models, clean up the response
+        if IS_INSTRUCT:
+            et = INSTRUCT_TOKENS["end_turn_token"]
+            ut = INSTRUCT_TOKENS["user_token"]
+            # Stop at end-of-turn or next user token
+            for stop_token in [et, ut]:
+                if stop_token in response:
+                    response = response[: response.index(stop_token)]
+
+        return response.strip() if response.strip() else "(empty response - try adjusting parameters)"
     except Exception as exc:
         logger.error("Generation error: %s", exc)
         return f"Error during generation: {exc}"
@@ -181,6 +254,7 @@ def upload_and_ingest(files) -> str:
             f"Vocab size: {tokenizer.vocab_size}\n\n"
             f"Tokenizer retrained. Now run:\n"
             f"  python train.py --size small\n"
+            f"  python instruction_tune.py --data ./data/instructions.json  (optional)\n"
             f"Then restart this app to use the new model."
         )
     except Exception as exc:
@@ -195,6 +269,7 @@ def clear_knowledge_base() -> str:
         CONFIG.paths.corpus_path,
         CONFIG.paths.best_model_path,
         CONFIG.paths.final_model_path,
+        CONFIG.paths.instruct_model_path,
     ]:
         if os.path.exists(path):
             os.remove(path)
@@ -203,13 +278,14 @@ def clear_knowledge_base() -> str:
     # Remove epoch checkpoints
     if os.path.isdir(CONFIG.paths.model_dir):
         for f in os.listdir(CONFIG.paths.model_dir):
-            if f.startswith("model_epoch") and f.endswith(".pt"):
+            if f.startswith("model_") and f.endswith(".pt"):
                 os.remove(os.path.join(CONFIG.paths.model_dir, f))
                 removed.append(f)
 
-    global MODEL, TOKENIZER
+    global MODEL, TOKENIZER, IS_INSTRUCT
     MODEL = None
     TOKENIZER = None
+    IS_INSTRUCT = False
 
     if removed:
         return f"Cleared: {', '.join(removed)}"
@@ -226,7 +302,11 @@ def get_stats() -> str:
             f for f in os.listdir(CONFIG.paths.data_dir)
             if f.lower().endswith(".txt")
         ]
-        lines.append(f"Data files: {len(txt_files)}")
+        json_files = [
+            f for f in os.listdir(CONFIG.paths.data_dir)
+            if f.lower().endswith(".json")
+        ]
+        lines.append(f"Training files: {len(txt_files)} .txt, {len(json_files)} .json")
     else:
         lines.append("Data files: 0 (./data/ not found)")
 
@@ -243,6 +323,10 @@ def get_stats() -> str:
     if MODEL is not None:
         lines.append(f"Model params: {MODEL.count_parameters(verbose=False)}")
         lines.append(f"Context length: {MODEL.cfg.context_length}")
+        rope_status = "RoPE" if MODEL.cfg.use_rope else "Learned"
+        lines.append(f"Position encoding: {rope_status}")
+        model_type = "Instruction-Tuned" if IS_INSTRUCT else "Base"
+        lines.append(f"Model type: {model_type}")
         lines.append(f"Device: {DEVICE}")
     else:
         lines.append("Model: not loaded")
@@ -274,6 +358,9 @@ def build_ui():
                     gr.Markdown(
                         f"**Model not loaded.**\n\n{load_msg}"
                     )
+                else:
+                    mode = "instruction-following" if IS_INSTRUCT else "text continuation"
+                    gr.Markdown(f"*Model loaded in **{mode}** mode.*")
 
                 with gr.Row():
                     with gr.Column(scale=3):
@@ -313,7 +400,7 @@ def build_ui():
                             value=get_stats(),
                             label="System Info",
                             interactive=False,
-                            lines=6,
+                            lines=8,
                         )
                         refresh_btn = gr.Button("Refresh Stats")
 
@@ -373,6 +460,15 @@ def build_ui():
                 )
                 upload_btn.click(
                     upload_and_ingest, [file_upload], [upload_output]
+                )
+
+                gr.Markdown("---")
+                gr.Markdown("#### Instruction Tuning")
+                gr.Markdown(
+                    "To enable Q&A-style responses, create a JSON file with "
+                    "instruction/response pairs and run:\n\n"
+                    "```\npython instruction_tune.py --data ./data/instructions.json\n```\n\n"
+                    "See `data/instructions_example.json` for the expected format."
                 )
 
                 gr.Markdown("---")
