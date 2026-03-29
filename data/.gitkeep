@@ -1,0 +1,2 @@
+# Place your .txt training files in this directory.
+# Then run: python ingest.py --source ./data/
